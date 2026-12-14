@@ -1,62 +1,118 @@
-import unittest
-from src.language_model import CharacterNGramModel
-from src.cipher import generate_key, get_decryption_key, encrypt, decrypt
-from src.solver import MCMCDecrypter
+"""Tests for perplexity_memory.solver."""
 
-class TestSolver(unittest.TestCase):
-    def setUp(self):
-        # Create a simple language model trained on a small repetitive text
-        self.lm = CharacterNGramModel(n=2, keep_spaces=True, alpha=0.1)
-        self.train_text = "the quick brown fox jumps over the lazy dog the quick brown fox jumps over the lazy dog"
-        self.lm.train_on_text(self.train_text)
-        self.decrypter = MCMCDecrypter(self.lm)
+from __future__ import annotations
 
-    def test_key_pinning(self):
-        pinned = {'a': 'b', 'c': 'd'}
-        key = self.decrypter.generate_initial_key("", pinned)
-        
-        self.assertEqual(key['a'], 'b')
-        self.assertEqual(key['c'], 'd')
-        
-        # Test propose_swap respects pinning
-        for _ in range(20):
-            new_key = self.decrypter.propose_swap(key, pinned)
-            self.assertEqual(new_key['a'], 'b')
-            self.assertEqual(new_key['c'], 'd')
+import math
 
-    def test_invalid_key_pinning_does_not_crash(self):
-        # Mappings with chars outside alphabet
-        pinned = {'!': 'a', 'a': '1'}
-        key = self.decrypter.generate_initial_key("", pinned)
-        # '!' and '1' should not be in decryption_key keys or values
-        self.assertNotIn('!', key)
-        self.assertNotIn('1', key.values())
+import pytest
 
-    def test_crack_simple(self):
-        # We'll encrypt a small phrase using a known key, and run MCMC.
-        # Since it's a test, we will run a small number of iterations
-        # and verify that the best score is better than the initial score.
-        plaintext = "the quick brown fox"
-        enc_key = generate_key(keep_spaces=True)
-        ciphertext = encrypt(plaintext, enc_key, keep_spaces=True)
-        
-        # Run MCMC
-        gen = self.decrypter.crack_generator(
+from perplexity_memory.cipher import encrypt, generate_key
+from perplexity_memory.language_model import CharacterNGramModel
+from perplexity_memory.solver import MCMCDecrypter
+
+
+@pytest.fixture()
+def sample_decrypter() -> MCMCDecrypter:
+    lm = CharacterNGramModel(n=2, keep_spaces=True, alpha=0.1)
+    lm.train_on_text(
+        "the quick brown fox jumps over the lazy dog the quick brown fox jumps over the lazy dog"
+    )
+    return MCMCDecrypter(lm, seed=123)
+
+
+def test_key_pinning_and_swap(sample_decrypter: MCMCDecrypter) -> None:
+    pinned = {"a": "b", "c": "d"}
+    key = sample_decrypter.generate_initial_key("", pinned)
+
+    assert key["a"] == "b"
+    assert key["c"] == "d"
+    assert len(set(key.values())) == 27
+
+    for _ in range(20):
+        new_key = sample_decrypter.propose_swap(key, pinned)
+        assert new_key["a"] == "b"
+        assert new_key["c"] == "d"
+        assert len(set(new_key.values())) == 27
+
+
+def test_duplicate_plaintext_pin_raises(sample_decrypter: MCMCDecrypter) -> None:
+    """Regression test: two ciphertext chars pinned to the same plaintext char must fail."""
+    with pytest.raises(ValueError, match="Duplicate plaintext target"):
+        sample_decrypter.generate_initial_key("", {"a": "e", "b": "e"})
+
+
+def test_invalid_chars_in_pin_ignored(sample_decrypter: MCMCDecrypter) -> None:
+    pinned = {"!": "a", "a": "1"}
+    key = sample_decrypter.generate_initial_key("", pinned)
+    assert "!" not in key
+    assert "1" not in key.values()
+    assert len(set(key.values())) == 27
+
+
+def test_crack_generator_deterministic_and_improves_score(
+    sample_decrypter: MCMCDecrypter,
+) -> None:
+    plaintext = "the quick brown fox"
+    enc_key = generate_key(keep_spaces=True, seed=7)
+    ciphertext = encrypt(plaintext, enc_key, keep_spaces=True)
+
+    run1 = list(
+        sample_decrypter.crack_generator(
             ciphertext,
-            iterations=500,
+            iterations=400,
             initial_temp=0.5,
             cooling_rate=0.99,
-            yield_interval=100
+            yield_interval=100,
+            seed=99,
         )
-        
-        results = list(gen)
-        # Verify generator yielded states
-        self.assertGreater(len(results), 0)
-        
-        # Verify the best score is greater than or equal to the first score
-        first_score = results[0]["score"]
-        best_score = results[-1]["best_score"]
-        self.assertGreaterEqual(best_score, first_score)
+    )
+    run2 = list(
+        sample_decrypter.crack_generator(
+            ciphertext,
+            iterations=400,
+            initial_temp=0.5,
+            cooling_rate=0.99,
+            yield_interval=100,
+            seed=99,
+        )
+    )
 
-if __name__ == "__main__":
-    unittest.main()
+    assert len(run1) > 0
+    assert run1[-1]["best_key"] == run2[-1]["best_key"]
+    assert math.isclose(run1[-1]["best_score"], run2[-1]["best_score"])
+    assert run1[-1]["best_score"] >= run1[0]["score"]
+    assert math.isfinite(run1[-1]["perplexity"])
+
+
+def test_crack_with_multiple_restarts(sample_decrypter: MCMCDecrypter) -> None:
+    enc_key = generate_key(keep_spaces=True, seed=11)
+    ciphertext = encrypt("the quick brown fox jumps over the lazy dog", enc_key, keep_spaces=True)
+
+    result = sample_decrypter.crack(
+        ciphertext,
+        iterations=300,
+        restarts=3,
+        seed=42,
+    )
+    assert len(result.best_key) == 27
+    assert len(result.decrypted_text) == len(ciphertext)
+    assert math.isfinite(result.best_perplexity)
+
+
+def test_crack_generator_validates_arguments(sample_decrypter: MCMCDecrypter) -> None:
+    with pytest.raises(ValueError, match="iterations"):
+        list(sample_decrypter.crack_generator("abc", iterations=0))
+    with pytest.raises(ValueError, match="restarts"):
+        list(sample_decrypter.crack_generator("abc", restarts=0))
+    with pytest.raises(ValueError, match="yield_interval"):
+        list(sample_decrypter.crack_generator("abc", yield_interval=0))
+    with pytest.raises(ValueError, match="initial_temp"):
+        list(sample_decrypter.crack_generator("abc", initial_temp=-1.0))
+    with pytest.raises(ValueError, match="initial_temp"):
+        list(sample_decrypter.crack_generator("abc", initial_temp=float("nan")))
+    with pytest.raises(ValueError, match="cooling_rate"):
+        list(sample_decrypter.crack_generator("abc", cooling_rate=0.0))
+    with pytest.raises(ValueError, match="cooling_rate"):
+        list(sample_decrypter.crack_generator("abc", cooling_rate=1.5))
+    with pytest.raises(ValueError, match="cooling_rate"):
+        list(sample_decrypter.crack_generator("abc", cooling_rate=float("inf")))

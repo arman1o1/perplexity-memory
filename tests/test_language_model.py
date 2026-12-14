@@ -1,63 +1,112 @@
-import unittest
-import tempfile
-import os
+"""Tests for perplexity_memory.language_model."""
+
+from __future__ import annotations
+
+import json
 import math
-from src.language_model import CharacterNGramModel
+from pathlib import Path
+from typing import Any
 
-class TestLanguageModel(unittest.TestCase):
-    def test_training_and_counts(self):
-        text = "abcabc"
-        model = CharacterNGramModel(n=3, keep_spaces=False, alpha=0.1)
-        model.train_on_text(text)
-        
-        # Text cleaned: "abcabc"
-        # Ngrams: "abc" (2), "bca" (1), "cab" (1)
-        # Contexts: "ab" (2), "bc" (1), "ca" (1)
-        
-        self.assertEqual(model.ngram_counts.get("abc", 0), 2)
-        self.assertEqual(model.ngram_counts.get("bca", 0), 1)
-        self.assertEqual(model.context_counts.get("ab", 0), 2)
-        self.assertEqual(model.context_counts.get("bc", 0), 1)
+import pytest
 
-    def test_log_likelihood(self):
-        text = "abcabc"
-        model = CharacterNGramModel(n=2, keep_spaces=False, alpha=1.0)
-        model.train_on_text(text)
-        
-        # Cleaned: "abcabc" (length 6)
-        # Ngrams: "ab" (2), "bc" (2), "ca" (1)
-        # Contexts: "a" (2), "b" (2), "c" (1)
-        # Vocabulary size = 26
-        
-        # Let's verify get_ngram_log_prob for "ab":
-        # count("ab") = 2
-        # count("a") = 2
-        # P("b" | "a") = (2 + 1.0) / (2 + 1.0 * 26) = 3 / 28
-        # log P("b" | "a") = log(3 / 28)
-        expected_log_prob = math.log(3 / 28)
-        self.assertAlmostEqual(model.get_ngram_log_prob("ab"), expected_log_prob)
+from perplexity_memory.language_model import CharacterNGramModel
 
-        # Log likelihood of "ab" should be log P("b" | "a")
-        ll = model.get_log_likelihood("ab")
-        self.assertAlmostEqual(ll, expected_log_prob)
 
-    def test_save_load(self):
-        text = "sample text for language modeling"
-        model = CharacterNGramModel(n=3, keep_spaces=True, alpha=0.01)
-        model.train_on_text(text)
-        
-        with tempfile.TemporaryDirectory() as tmpdir:
-            filepath = os.path.join(tmpdir, "model.json")
-            model.save(filepath)
-            
-            loaded_model = CharacterNGramModel()
-            loaded_model.load(filepath)
-            
-            self.assertEqual(loaded_model.n, model.n)
-            self.assertEqual(loaded_model.keep_spaces, model.keep_spaces)
-            self.assertEqual(loaded_model.alpha, model.alpha)
-            self.assertEqual(loaded_model.ngram_counts, model.ngram_counts)
-            self.assertEqual(loaded_model.context_counts, model.context_counts)
+@pytest.mark.parametrize("bad_n", [0, -1, True])
+def test_invalid_n_raises(bad_n: Any) -> None:
+    with pytest.raises(ValueError, match="n must be"):
+        CharacterNGramModel(n=bad_n)
 
-if __name__ == "__main__":
-    unittest.main()
+
+@pytest.mark.parametrize("bad_alpha", [0.0, -0.5, False, float("nan"), float("inf")])
+def test_invalid_alpha_raises(bad_alpha: Any) -> None:
+    with pytest.raises(ValueError, match="alpha must be"):
+        CharacterNGramModel(alpha=bad_alpha)
+
+
+def test_training_and_counts() -> None:
+    model = CharacterNGramModel(n=3, keep_spaces=False, alpha=0.1)
+    model.train_on_text("abcabc")
+
+    assert model.ngram_counts.get("abc", 0) == 2
+    assert model.ngram_counts.get("bca", 0) == 1
+    assert model.context_counts.get("ab", 0) == 2
+    assert model.context_counts.get("bc", 0) == 1
+
+
+def test_log_likelihood_perplexity_and_validation() -> None:
+    model = CharacterNGramModel(n=2, keep_spaces=False, alpha=1.0)
+    model.train_on_text("abcabc")
+
+    expected_log_prob = math.log(3 / 28)
+    assert math.isclose(model.get_ngram_log_prob("ab"), expected_log_prob)
+    assert math.isclose(model.get_log_likelihood("ab"), expected_log_prob)
+    assert math.isclose(model.score_text("ab"), expected_log_prob)
+    assert math.isclose(model.perplexity("ab"), math.exp(-expected_log_prob))
+    assert math.isinf(model.perplexity("a"))
+
+    with pytest.raises(ValueError, match="length 2"):
+        model.get_ngram_log_prob("abc")
+
+
+def test_score_text_matches_get_log_likelihood_without_space_mangling() -> None:
+    model = CharacterNGramModel(n=2, keep_spaces=True, alpha=0.1)
+    model.train_on_text("the quick brown fox")
+
+    # Repeated spaces should be scored as actual 2-grams when clean=False / score_text
+    raw = "a  b"
+    ll_no_clean = model.get_log_likelihood(raw, clean=False)
+    ll_score = model.score_text(raw)
+    assert math.isclose(ll_no_clean, ll_score)
+    expected = (
+        model.get_ngram_log_prob("a ")
+        + model.get_ngram_log_prob("  ")
+        + model.get_ngram_log_prob(" b")
+    )
+    assert math.isclose(ll_score, expected)
+
+
+def test_save_and_from_file_roundtrip(tmp_path: Path) -> None:
+    model = CharacterNGramModel(n=3, keep_spaces=True, alpha=0.01)
+    model.train_on_text("sample text for language modeling")
+
+    filepath = tmp_path / "model.json"
+    model.save(filepath)
+
+    loaded = CharacterNGramModel.from_file(filepath)
+    assert loaded.n == model.n
+    assert loaded.keep_spaces == model.keep_spaces
+    assert loaded.alpha == model.alpha
+    assert loaded.ngram_counts == model.ngram_counts
+    assert loaded.context_counts == model.context_counts
+    assert math.isclose(
+        loaded.get_log_likelihood("sample text"),
+        model.get_log_likelihood("sample text"),
+    )
+
+
+@pytest.mark.parametrize(
+    ("bad_n", "bad_alpha"),
+    [
+        (0, 0.01),
+        (True, 0.01),
+        (3, float("nan")),
+        (3, 0.0),
+    ],
+)
+def test_load_rejects_invalid_hyperparameters(tmp_path: Path, bad_n: Any, bad_alpha: Any) -> None:
+    filepath = tmp_path / "bad_model.json"
+    filepath.write_text(
+        json.dumps(
+            {
+                "n": bad_n,
+                "keep_spaces": True,
+                "alpha": bad_alpha,
+                "ngram_counts": {},
+                "context_counts": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Loaded model has invalid"):
+        CharacterNGramModel.from_file(filepath)

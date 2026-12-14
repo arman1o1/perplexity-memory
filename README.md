@@ -1,70 +1,98 @@
-# Cryptographic Cipher Cracker via Perplexity Minimization
+# Perplexity Memory – Cryptographic Cipher Cracker
 
-An AI-driven cryptographic cracker that decrypts monoalphabetic substitution ciphers without knowing the key. It utilizes a character-level N-gram language model trained on standard English text, and uses Markov Chain Monte Carlo (MCMC) / Simulated Annealing to search the space of possible decryption keys by minimizing perplexity (maximizing log-likelihood).
+[![CI](https://github.com/arman1o1/perplexity-memory/actions/workflows/ci.yml/badge.svg)](https://github.com/arman1o1/perplexity-memory/actions/workflows/ci.yml)
+[![Python Version](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
+A fast, zero-ML-framework monoalphabetic substitution cipher cracker that recovers plaintext without knowing the key. It trains a character-level N-gram language model with Laplace (add-alpha) smoothing and searches key space via Markov Chain Monte Carlo (MCMC) / Simulated Annealing to minimize perplexity (maximize log-likelihood).
+
+## Features
+
+- **Fast In-Place MCMC Engine**: Uses C-accelerated `str.translate()` with zero-allocation in-place swap/revert proposals and a regex-free `score_text()` hot path.
+- **26- or 27-Character Alphabets**: Supports both letter-only (`a-z`) and space-included (`a-z` + space) models without corrupting repeated or leading/trailing encrypted spaces.
+- **Reproducible & Multi-Restart Cracking**: Supports deterministic `--seed` runs, multi-restart search (`--restarts`), and validated bijective key pinning (`--pin`).
+- **True Perplexity Reporting**: Computes and displays character-level perplexity ($\exp(-\text{LL}/N)$) alongside log-likelihood in both the live Rich terminal dashboard and `--no-dashboard` scripted mode.
 
 ## Project Structure
 
-* **src/**
-  * `cipher.py`: Substitution cipher operations (encrypt, decrypt, key generation).
-  * `language_model.py`: Character-level N-gram language model (2-gram to 5-gram) with Laplace smoothing and log-probability caching.
-  * `main.py`: Command-line interface with train, encrypt, and crack modes, featuring a live terminal dashboard.
-  * `solver.py`: MCMC and Simulated Annealing search engine with interactive key pinning.
-  * `utils.py`: Text cleaning and preprocessing utilities.
-* **tests/**
-  * `test_cipher.py`: Unit tests for cipher operations.
-  * `test_language_model.py`: Unit tests for language model calculations.
-  * `test_solver.py`: Unit tests for key generation, pinning, and cracking.
-* `requirements.txt`: Python package dependencies.
-* `.gitignore`: Exclusions for temporary, local, and agent files.
+- `src/perplexity_memory/`
+  - `utils.py`: Alphabet constants, corpus normalization (`clean_text`), and non-destructive ciphertext sanitization (`sanitize_ciphertext`).
+  - `cipher.py`: Substitution key generation, bijection-checked inversion, and `str.translate`-backed `encrypt` / `decrypt`.
+  - `language_model.py`: Character-level N-gram language model with add-alpha smoothing, fast `score_text()`, `perplexity()`, and JSON serialization.
+  - `solver.py`: `MCMCDecrypter` with validated key pinning, multi-restarts, seeding, and streaming `crack_generator()` / `crack()`.
+  - `cli.py`: `perplexity-memory` CLI (`train`, `encrypt`, `crack`) with Rich live dashboard and non-TTY fallback.
+- `tests/`: Comprehensive `pytest` suite covering cipher operations, language model math, solver regressions, and CLI workflows.
 
-## Setup and Installation
+## Installation
 
-1. Clone this repository.
-2. Initialize and activate a virtual environment:
-   ```bash
-   python -m venv venv
-   # On Windows:
-   venv\Scripts\activate
-   # On macOS/Linux:
-   source venv/bin/activate
-   ```
-3. Install the required dependencies:
-   ```bash
-   pip install -r requirements.txt
-   ```
+### Prerequisites
+- Python 3.10 or higher
+- [uv](https://github.com/astral-sh/uv) (recommended) or `pip`
 
-## Running the Application
+### Setup with `uv`
+```bash
+git clone https://github.com/arman1o1/perplexity-memory.git
+cd perplexity-memory
+uv venv
+uv pip install -e .
+```
 
-The application is run through the CLI tool `src/main.py`.
+### Setup with `pip`
+```bash
+git clone https://github.com/arman1o1/perplexity-memory.git
+cd perplexity-memory
+pip install -e .
+```
+
+## Usage
+
+You can invoke the installed CLI via `perplexity-memory` or `python -m perplexity_memory`.
 
 ### 1. Train the Language Model
-Train the N-gram language model on a text corpus (e.g., `arthur-conan-doyle.tok.train.txt` from the parent directory):
 ```bash
-python src/main.py train --corpus "path/to/corpus.txt" --model model.json -n 3
+perplexity-memory train --corpus path/to/corpus.txt --model model.json -n 3
 ```
 
 ### 2. Encrypt a Plaintext
-Encrypt a plaintext message using a random key aligned with your trained model's settings:
 ```bash
-python src/main.py encrypt --text "your secret message here" --model model.json --out-file ciphertext.txt
-```
-To preserve spaces (recommended for easier cracking):
-```bash
-python src/main.py encrypt --text "your secret message here" --model model.json --preserve-spaces --out-file ciphertext.txt
+perplexity-memory encrypt \
+  --text "your secret message here" \
+  --model model.json \
+  --preserve-spaces \
+  --seed 42 \
+  --out-file ciphertext.txt
 ```
 
 ### 3. Crack a Ciphertext
-Crack a ciphertext file using MCMC / Simulated Annealing:
 ```bash
-python src/main.py crack --file ciphertext.txt --model model.json --iterations 15000 --temp 1.0 --cooling 0.9995
+perplexity-memory crack \
+  --file ciphertext.txt \
+  --model model.json \
+  --iterations 15000 \
+  --restarts 3 \
+  --temp 1.0 \
+  --cooling 0.9995 \
+  --preserve-spaces
 ```
-Options:
-* `--preserve-spaces`: Pins the space character to space, which significantly accelerates decryption.
-* `--pin`: Pin specific mappings if you know them (e.g., `--pin "x:e,q:t"`).
 
-## Testing
+Useful options:
+- `--preserve-spaces`: Pins the space character to space for faster convergence.
+- `--pin "x:e,q:t"`: Pins known ciphertext-to-plaintext character mappings (enforces bijection).
+- `--seed 42`: Makes cracking reproducible.
+- `--restarts 3`: Runs multiple independent annealing chains and keeps the global best key.
+- `--no-dashboard`: Runs cleanly in non-interactive shells or scripts.
+- `--out-file decrypted.txt`: Writes the best recovered plaintext to a file.
 
-To run the automated unit tests:
+## Development
+
 ```bash
-python -m unittest discover -s tests
+uv pip install -e ".[dev]"
+ruff check .
+ruff format --check .
+mypy src tests
+pytest --cov=perplexity_memory --cov-report=term-missing
 ```
+
+## License
+
+This project is licensed under the MIT License – see the [LICENSE](LICENSE) file for details.
